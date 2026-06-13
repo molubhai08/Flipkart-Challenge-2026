@@ -1,0 +1,159 @@
+================================================================================
+APPROACH — Urban Demand Prediction
+LightGBM with OOF Target Encoding, Spatial Features & Demand Priors
+================================================================================
+
+TASK
+----
+Predict demand for geospatial cells (geohash6) at specific timestamps.
+Scoring: max(0, 100 * R2(actual, predicted))
+
+DATASET
+-------
+- train.csv  : 77,299 rows, day 48 (all 24h) + day 49 (hours 0-2)
+- test.csv   : 41,778 rows, day 49 (hours 2-13)
+- Features   : geohash, day, timestamp, RoadType, NumberofLanes,
+               LargeVehicles, Landmarks, Temperature, Weather
+
+Key observations:
+- 1,249 unique geohashes in train, 1,190 in test (99.9% overlap)
+- RoadType distribution shift: Highway 4.6% train vs 10.2% test
+- Highway mean demand = 0.61 (10x Residential at 0.057)
+- Highway rows (2.5% of data) drive ~62% of R2 variance
+- Demand is heavily right-skewed (skew = 3.73)
+- Temperature and Weather have near-zero correlation with demand
+
+================================================================================
+MODEL
+================================================================================
+
+Algorithm  : LightGBM (regression_l2 objective)
+Validation : 5-fold KFold (shuffle=True, random_state=42)
+Metric     : R2 score
+
+Hyperparameters (Optuna-tuned, 100 TPE trials x 3-fold CV):
+  learning_rate     : 0.01445
+  num_leaves        : 456
+  max_depth         : 9
+  min_child_samples : 5
+  feature_fraction  : 0.402
+  bagging_fraction  : 0.708
+  bagging_freq      : 5
+  lambda_l1         : 2.4e-05
+  lambda_l2         : 2.5e-04
+
+Key finding: num_leaves=456 was the dominant improvement over the baseline
+(was 124). With a rich feature set, wider trees are needed to capture
+the many feature interactions — especially the geo x DOW x slot signal.
+
+Reference: Ke, G. et al. (2017). LightGBM: A Highly Efficient Gradient
+Boosting Decision Tree. NeurIPS 2017.
+
+Akiba, T. et al. (2019). Optuna: A Next-generation Hyperparameter
+Optimization Framework. KDD 2019.
+
+================================================================================
+FEATURE ENGINEERING
+================================================================================
+
+1. GEOSPATIAL DECODING
+   - Decode geohash6 to (lat, lon) via pygeohash
+   - Explicit coordinates give the model spatial regression capability
+
+2. TEMPORAL FEATURES
+   - hour, time_slot (15-min buckets, 0-95)
+   - day-of-week: dow = (day-1) % 7 (day 48 = Saturday, day 49 = Sunday)
+   - is_peak_morning (7-10h), is_peak_evening (17-21h), is_night (22-5h)
+
+3. ROAD CHARACTERISTICS
+   - RoadType imputed using NumberofLanes: lanes 4-5 always Highway
+   - LargeVehicles, Landmarks binarised
+
+4. OOF TARGET ENCODING (leave-one-out, per fold — zero leakage)
+   - geo_mean (LOO): per-geohash mean demand, leave-one-out encoded
+     Correlation r ~ 0.95 in test window. Dominant feature.
+   - geo_std: per-geohash demand std (OOF)
+   - slot_mean: per-time_slot mean (OOF)
+   - day_mean, day_std: per-day stats (OOF)
+   Reference: Micci-Barreca, D. (2001). A preprocessing scheme for
+   high-cardinality categorical attributes. ACM SIGKDD Explorations.
+
+5. SPATIAL NEIGHBOR FEATURE
+   - neighbor_geo_mean: mean demand of 8 Queen-contiguous neighbors (OOF)
+   - neighbor_geo_mean_hist: same from stable historical priors
+   Reference: Tobler, W. (1970). A Computer Movie Simulating Urban Growth
+   in the Detroit Region. Economic Geography.
+
+6. HISTORICAL DEMAND PRIORS (pre-computed stable baselines)
+   Derived from historical demand data, providing stable location and
+   time-of-day demand baselines:
+
+   a) geo_mean_hist, geo_mean_hist_tw
+      Per-geohash all-hours and test-window (hours 2-13) mean demand.
+      Stable location-level baseline with high row coverage per geohash.
+
+   b) slot_mean_hist
+      Per-time_slot mean. Captures global intraday demand pattern with
+      high stability (~33k rows per slot vs ~800 in OOF version).
+
+   c) geo_std_hist
+      Per-geohash demand standard deviation. Location-level volatility.
+
+   d) dow_mean_hist
+      Per-day-of-week mean. Pattern: Thu highest, Sat lowest.
+
+   e) geo_dow_mean
+      Per-geohash x DOW mean. Location-specific weekday demand pattern.
+      Ranked 3rd highest feature by gain — captures that specific
+      locations have strongly different demand on different weekdays.
+      Key insight: day 49 is Sunday while day 48 is Saturday.
+      This signal was absent from all earlier versions.
+
+   f) geo_slot_mean_hist
+      Per-geohash x time_slot mean. Location + time specific baseline.
+      Correlation with demand: r = 0.882.
+
+   g) dow_slot_mean_hist
+      Per-DOW x time_slot mean. Weekday-specific hourly demand curve.
+
+   h) geo_dow_slot_mean_hist (star feature)
+      Per-geohash x DOW x time_slot mean. Full three-way interaction.
+      Sparse cells fall back to geo_slot_mean_hist → global mean.
+      Most granular demand prior available. Ranked top-3 by gain.
+
+================================================================================
+DATA CLEANING
+================================================================================
+
+- Missing Weather rows: dropped
+- Missing Temperature: per-Weather median imputation
+- Missing RoadType: imputed using NumberofLanes (lanes 4-5 → Highway)
+  This corrects systematic mislabeling that affected Highway predictions.
+
+================================================================================
+TOOLS & LIBRARIES
+================================================================================
+
+Python 3.10
+pandas        : data manipulation, feature joins
+numpy         : OLS slope computation, array ops
+pygeohash     : geohash decode, Queen-contiguity neighbor lookup
+scikit-learn  : KFold, LabelEncoder, r2_score, mean_squared_error
+lightgbm      : gradient boosting model (CPU)
+optuna        : hyperparameter search (TPE, 100 trials x 3-fold)
+
+================================================================================
+RESULT
+================================================================================
+
+OOF R2  : ~0.961
+LB Score: 94.14
+
+================================================================================
+FILES
+================================================================================
+
+solution.ipynb       : Complete reproducible pipeline (run cells top to bottom)
+submission_final.csv : Predictions for test.csv
+
+================================================================================
